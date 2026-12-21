@@ -15,6 +15,7 @@ Deploy the server with [deployment.md](deployment.md).
 1. An allowlisted user sends a private Telegram message.
 2. The MCP server stores the message and wakes a Grok Bot routine.
 3. Grok Bot claims the inbox through MCP tools and replies in the same Telegram chat.
+4. Scheduled routines can send a proactive message with `send_telegram_message`, or with `send_telegram_reply` and an empty `message_ids` list.
 
 ## Generate an MCP token
 
@@ -58,6 +59,7 @@ Do not paste the token into chat.
    - `claim_messages`
    - `get_conversation`
    - `send_telegram_reply`
+   - `send_telegram_message`
    - `release_messages`
 
 After the connector is saved, finish allowlist and routine setup in [deployment.md](deployment.md). Then send the Telegram bot a private message.

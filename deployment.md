@@ -211,3 +211,4 @@ https://grok-mcp.s-sidorov.ru/mcp
 | MCP stream hangs | Buffering is still on | Confirm the `_location` snippet is installed and nginx-proxy was reloaded |
 | Telegram messages are ignored | Sender is not on the allowlist, or the webhook secret does not match | Check `tg-grok allowlist` and restart the app so it registers the webhook again |
 | Telegram messages do not wake Grok Bot | Routine webhook is missing or the stored key cannot be decrypted | Run `tg-grok grok-webhook set`; do not change `SETTINGS_ENCRYPTION_KEY` after the key is stored |
+| Proactive Telegram sends fail | The chat is not allowlisted, or the Bot still uses a bridge that requires `message_ids` | Allowlist the Telegram user, refresh the MCP connector, and call `send_telegram_message` or `send_telegram_reply` with empty `message_ids` |
