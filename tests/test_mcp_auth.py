@@ -43,5 +43,6 @@ async def test_mcp_lists_tools_with_valid_token(settings: Settings, store: Store
         "claim_messages",
         "get_conversation",
         "send_telegram_reply",
+        "send_telegram_message",
         "release_messages",
     }

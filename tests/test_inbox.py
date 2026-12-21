@@ -49,3 +49,20 @@ async def test_claim_reply_and_release_flow(store: Store) -> None:
     assert history[0]["status"] == "replied"
     assert await store.list_pending_messages() == []
     assert claimed[0]["chat_id"] == 42
+
+
+async def test_ensure_allowlisted_chat(store: Store) -> None:
+    assert await store.ensure_allowlisted_chat(42) is False
+    await store.add_allowed_user(42, "owner")
+    assert await store.ensure_allowlisted_chat(42) is True
+    await store.ingest_telegram_text(
+        chat_id=42,
+        user_id=42,
+        telegram_message_id=1,
+        text="hello",
+        allowed=True,
+        private=True,
+    )
+    assert await store.ensure_allowlisted_chat(42) is True
+    await store.remove_allowed_user(42)
+    assert await store.ensure_allowlisted_chat(42) is False

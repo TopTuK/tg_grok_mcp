@@ -258,6 +258,25 @@ class Store:
                 session.expunge(row)
             return rows
 
+    async def ensure_allowlisted_chat(self, chat_id: int) -> bool:
+        """Return True when chat_id belongs to an allowlisted user, creating the chat if needed."""
+        async with session_scope(self._sessions) as session:
+            chat = await session.get(Chat, chat_id)
+            if chat is None:
+                user = await session.get(AllowedUser, chat_id)
+                if user is None:
+                    return False
+                session.add(
+                    Chat(
+                        telegram_chat_id=chat_id,
+                        telegram_user_id=chat_id,
+                        updated_at=utcnow(),
+                    )
+                )
+                return True
+            user = await session.get(AllowedUser, chat.telegram_user_id)
+            return user is not None
+
     def _pending_query(self, cutoff: datetime) -> Select[tuple[Message]]:
         return (
             select(Message)
