@@ -1,0 +1,55 @@
+# Production compose: runs the prebuilt image tagged by the deploy workflow instead of building.
+#
+# TLS and the public domain are handled by the shared nginx-proxy on the external `pmi_network`.
+# `app` joins it and advertises itself through VIRTUAL_HOST/VIRTUAL_PORT; `db` stays on the internal
+# network only. Credentials come from .env on the server (see deployment.md).
+services:
+  app:
+    image: tg-grok-mcp:latest
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://tg:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is missing from .env}@db:5432/tg_grok
+      PUBLIC_HOSTNAME: ${PUBLIC_HOSTNAME:-grok-mcp.s-sidorov.ru}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://grok-mcp.s-sidorov.ru}
+      REGISTER_TELEGRAM_WEBHOOK: "true"
+      VIRTUAL_HOST: ${PUBLIC_HOSTNAME:-grok-mcp.s-sidorov.ru}
+      VIRTUAL_PORT: "8000"
+      LETSENCRYPT_HOST: ${PUBLIC_HOSTNAME:-grok-mcp.s-sidorov.ru}
+    ports:
+      - "127.0.0.1:${WEB_HOST_PORT:-8088}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - default
+      - pmi_network
+    restart: unless-stopped
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: tg
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is missing from .env}
+      POSTGRES_DB: tg_grok
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U tg -d tg_grok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - default
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+networks:
+  pmi_network:
+    external: true

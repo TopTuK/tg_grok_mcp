@@ -1,0 +1,150 @@
+name: Manual deploy production
+
+on: workflow_dispatch
+
+env:
+  REGISTRY: ghcr.io
+  # Directory on the production server holding docker-compose.production.yml and .env.
+  # Change it here or set the DEPLOY_DIR repository variable.
+  DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/home/toptuk/tg_grok_mcp' }}
+
+jobs:
+  build:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ghcr.io requires lowercase image names; GITHUB_REPOSITORY may contain uppercase
+      - name: Compute the image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.image.outputs.name }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to PROD
+    runs-on: ubuntu-latest
+    needs: build
+    env:
+      SSH_KEY_PATH: /tmp/ssh_key
+      ENV_FILE_PATH: /tmp/production.env
+      SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || 22 }}
+      IMAGE: ${{ needs.build.outputs.image }}
+      HOST: ${{ vars.VIRTUAL_HOST || 'grok-mcp.s-sidorov.ru' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate deploy secrets
+        run: |
+          if [ -z "${{ secrets.PRODUCTION_SSH_USERNAME }}" ]; then
+            echo "::error::PRODUCTION_SSH_USERNAME secret is not set or empty (this causes 'runner@host' and Permission denied)"
+            exit 1
+          fi
+          if [ -z "${{ secrets.PRODUCTION_SSH_HOST }}" ]; then
+            echo "::error::PRODUCTION_SSH_HOST secret is not set or empty"
+            exit 1
+          fi
+          if [ -z "${{ secrets.PRODUCTION_SSH_KEY }}" ]; then
+            echo "::error::PRODUCTION_SSH_KEY secret is not set or empty"
+            exit 1
+          fi
+          if [ -z "${{ secrets.REGISTRY_TOKEN }}" ]; then
+            echo "::error::REGISTRY_TOKEN secret is not set or empty (a GitHub PAT with read:packages, used to pull images on the server)"
+            exit 1
+          fi
+          if [ -z "${{ secrets.TELEGRAM_BOT_TOKEN }}" ]; then
+            echo "::error::TELEGRAM_BOT_TOKEN secret is not set or empty"
+            exit 1
+          fi
+
+      - name: Setup SSH key
+        run: |
+          printf '%s\n' "${{ secrets.PRODUCTION_SSH_KEY }}" | sed 's/\r$//' > ${{ env.SSH_KEY_PATH }}
+          chmod 600 ${{ env.SSH_KEY_PATH }}
+          head -n1 ${{ env.SSH_KEY_PATH }} | grep -q "BEGIN.*KEY" || (echo "Invalid key format" && exit 1)
+
+      # The database password, webhook secret, and encryption key are not secrets of this workflow: the server
+      # generates them at the first deploy and keeps them (see the deploy step), so that a redeploy
+      # never changes them.
+      - name: Generate production .env
+        run: |
+          {
+            echo "PUBLIC_HOSTNAME=${{ env.HOST }}"
+            echo "PUBLIC_BASE_URL=https://${{ env.HOST }}"
+            echo "WEB_HOST_PORT=${{ vars.WEB_HOST_PORT || '8088' }}"
+            echo "LETSENCRYPT_EMAIL=${{ vars.LETSENCRYPT_EMAIL }}"
+            echo "TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}"
+            echo "CLAIM_TIMEOUT_SECONDS=${{ vars.CLAIM_TIMEOUT_SECONDS || '300' }}"
+            echo "WAKE_COALESCE_SECONDS=${{ vars.WAKE_COALESCE_SECONDS || '3' }}"
+          } > ${{ env.ENV_FILE_PATH }}
+          chmod 600 ${{ env.ENV_FILE_PATH }}
+
+      - name: Copy docker-compose and .env to server
+        run: |
+          ssh -p ${{ env.SSH_PORT }} -o StrictHostKeyChecking=no -o IdentitiesOnly=yes -i ${{ env.SSH_KEY_PATH }} \
+            ${{ secrets.PRODUCTION_SSH_USERNAME }}@${{ secrets.PRODUCTION_SSH_HOST }} \
+            "mkdir -p ${{ env.DEPLOY_DIR }}"
+          scp -P ${{ env.SSH_PORT }} -o StrictHostKeyChecking=no -o IdentitiesOnly=yes -i ${{ env.SSH_KEY_PATH }} \
+            docker-compose.production.yml ${{ env.ENV_FILE_PATH }} \
+            ${{ secrets.PRODUCTION_SSH_USERNAME }}@${{ secrets.PRODUCTION_SSH_HOST }}:${{ env.DEPLOY_DIR }}/
+
+      - name: Deploy on PROD server
+        run: |
+          ssh -p ${{ env.SSH_PORT }} -o StrictHostKeyChecking=no -o IdentitiesOnly=yes -i ${{ env.SSH_KEY_PATH }} \
+            ${{ secrets.PRODUCTION_SSH_USERNAME }}@${{ secrets.PRODUCTION_SSH_HOST }} "
+          set -e
+          cd ${{ env.DEPLOY_DIR }}
+
+          # Keep what only the server knows, then fill in the rest from this deploy.
+          { grep -E '^(POSTGRES_PASSWORD|TELEGRAM_WEBHOOK_SECRET|SETTINGS_ENCRYPTION_KEY|GROK_WEBHOOK_URL|GROK_WEBHOOK_KEY)=' .env 2>/dev/null || true; } > kept.env
+          cat production.env kept.env > .env.new
+          grep -q '^POSTGRES_PASSWORD=' .env.new || echo \"POSTGRES_PASSWORD=\$(tr -dc 'a-f0-9' < /dev/urandom | head -c 64)\" >> .env.new
+          grep -q '^TELEGRAM_WEBHOOK_SECRET=' .env.new || echo \"TELEGRAM_WEBHOOK_SECRET=\$(tr -dc 'a-f0-9' < /dev/urandom | head -c 64)\" >> .env.new
+          chmod 600 .env.new && mv .env.new .env && rm -f kept.env production.env
+
+          echo '${{ secrets.REGISTRY_TOKEN }}' | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+          (docker network inspect pmi_network >/dev/null 2>&1 || docker network create pmi_network)
+          docker pull ${{ env.IMAGE }}:latest
+          docker tag ${{ env.IMAGE }}:latest tg-grok-mcp:latest
+          grep -q '^SETTINGS_ENCRYPTION_KEY=' .env || echo \"SETTINGS_ENCRYPTION_KEY=\$(docker run --rm --entrypoint python tg-grok-mcp:latest -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')\" >> .env
+          chmod 600 .env
+          docker compose -f docker-compose.production.yml down --remove-orphans
+          docker compose -f docker-compose.production.yml up -d --no-build --force-recreate --wait --wait-timeout 180
+          docker image prune -af
+          "
+
+      - name: Verify the deployment
+        run: |
+          ssh -p ${{ env.SSH_PORT }} -o StrictHostKeyChecking=no -o IdentitiesOnly=yes -i ${{ env.SSH_KEY_PATH }} \
+            ${{ secrets.PRODUCTION_SSH_USERNAME }}@${{ secrets.PRODUCTION_SSH_HOST }} \
+            "curl -fsS --retry 5 --retry-delay 3 --retry-connrefused http://127.0.0.1:${{ vars.WEB_HOST_PORT || '8088' }}/healthz"
+
+      - name: Clean up local secrets
+        if: always()
+        run: rm -f ${{ env.SSH_KEY_PATH }} ${{ env.ENV_FILE_PATH }}
